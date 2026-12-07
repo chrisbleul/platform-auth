@@ -32,6 +32,26 @@ export function createMcpOAuth(options) {
         .map((v) => v.trim())
         .filter(Boolean) ?? [];
     const allowed = (config, id) => list(config.OAUTH_ALLOWED_USER_IDS).includes(id);
+    const clients = (config) => {
+        const result = new Map();
+        if (config.OAUTH_CLIENT_ID)
+            result.set(config.OAUTH_CLIENT_ID, list(config.OAUTH_REDIRECT_URIS));
+        if (config.OAUTH_CLAUDE_CLIENT_ID || config.OAUTH_CLAUDE_REDIRECT_URI) {
+            const id = config.OAUTH_CLAUDE_CLIENT_ID;
+            const redirect = config.OAUTH_CLAUDE_REDIRECT_URI;
+            if (!id || !redirect || result.has(id))
+                throw new Error('Ungültiger Claude-OAuth-Client');
+            const url = new URL(redirect);
+            if (url.protocol !== 'https:' || url.username || url.password || url.hash || url.search)
+                throw new Error('Ungültige Claude-OAuth-Rücksprungadresse');
+            result.set(id, [redirect]);
+        }
+        return result;
+    };
+    const registered = (config, client, redirect) => {
+        const redirects = clients(config).get(client);
+        return !!redirects && (redirect === undefined || redirects.includes(redirect));
+    };
     const oauthResource = (config) => `${config.PUBLIC_URL}${CHATGPT_MCP_PATH}`;
     const issuer = (config) => `${config.PUBLIC_URL}/oauth`;
     const oauthChallenge = (config, error = 'invalid_token', scope = SCOPES[0]) => `Bearer resource_metadata="${config.PUBLIC_URL}/.well-known/oauth-protected-resource", error="${error}", error_description="Authorization required", scope="${scope}"`;
@@ -42,7 +62,7 @@ export function createMcpOAuth(options) {
         const { rows } = await pool.query(`select g.user_id as "userId", g.email, g.client_id as "clientId", g.scopes, g.id as "grantId"
        from oauth_token t join oauth_grant g on g.id=t.grant_id
       where t.hash=$1 and t.kind='access' and t.expires_at>now() and not t.consumed
-        and not g.revoked and g.expires_at>now() and g.resource=$2 and g.client_id=$3`, [tokenHash(header.slice(7)), oauthResource(config), config.OAUTH_CLIENT_ID]);
+        and not g.revoked and g.expires_at>now() and g.resource=$2 and g.client_id=any($3::text[])`, [tokenHash(header.slice(7)), oauthResource(config), [...clients(config).keys()]]);
         const identity = rows[0];
         return identity && allowed(config, identity.userId) ? identity : null;
     }
@@ -89,6 +109,7 @@ export function createMcpOAuth(options) {
     async function registerOAuthRoutes(app, pool, config) {
         if (!config.OAUTH_CLIENT_ID)
             return;
+        clients(config);
         // Eigener Scope: Form-Parser und Rate-Limit verändern keine bestehenden API-Routen.
         await app.register(async (oauth) => {
             await oauth.register(rateLimit, { max: 60, timeWindow: '1 minute' });
@@ -162,8 +183,7 @@ export function createMcpOAuth(options) {
                     return error(reply, 'invalid_request');
                 const q = parsed.data;
                 // Vor jeder Weiterleitung: exakte Registrierung prüfen, keine Wildcards oder offene Redirects.
-                if (q.client_id !== config.OAUTH_CLIENT_ID ||
-                    !list(config.OAUTH_REDIRECT_URIS).includes(q.redirect_uri))
+                if (!registered(config, q.client_id, q.redirect_uri))
                     return error(reply, 'invalid_client');
                 if (q.resource !== oauthResource(config))
                     return error(reply, 'invalid_target');
@@ -188,11 +208,11 @@ export function createMcpOAuth(options) {
                 // Chromium prüft form-action auch bei der anschließenden OAuth-Weiterleitung.
                 reply.header('Content-Security-Policy', `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${new URL(q.redirect_uri).origin}; frame-ancestors 'none'; base-uri 'none'`);
                 return reply.type('text/html')
-                    .send(`<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(options.name)} mit ChatGPT verbinden</title>
+                    .send(`<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(options.name)} mit ${q.client_id === config.OAUTH_CLAUDE_CLIENT_ID ? 'Claude' : 'ChatGPT'} verbinden</title>
         <style>body{font:17px/1.5 system-ui;max-width:36rem;margin:3rem auto;padding:1rem}button{font:inherit;padding:.6rem 1rem;margin:.3rem}h1{font-size:1.5rem}</style>
-        <h1>${escape(options.name)} mit ChatGPT verbinden</h1><p>Angemeldet als ${escape(request.user.email)}.</p>
+        <h1>${escape(options.name)} mit ${q.client_id === config.OAUTH_CLAUDE_CLIENT_ID ? 'Claude' : 'ChatGPT'} verbinden</h1><p>Angemeldet als ${escape(request.user.email)}.</p>
         <p>${escape(options.description ?? options.name)} lesen${scopes.includes(SCOPES[1]) ? ' und bearbeiten' : ''}.</p>
-        <p>Die Freigabe gilt für 30 Tage. Du kannst sie unter <a href="${issuer(config)}/connections">ChatGPT-Verbindungen</a> jederzeit widerrufen.</p>
+        <p>Die Freigabe gilt für 30 Tage. Du kannst sie unter <a href="${issuer(config)}/connections">Verbindungen</a> jederzeit widerrufen.</p>
         <form method="post" action="${issuer(config)}/authorize"><input type="hidden" name="nonce" value="${nonce}">
         <button name="decision" value="allow">Verbindung erlauben</button><button name="decision" value="deny">Abbrechen</button></form></html>`);
             });
@@ -215,8 +235,7 @@ export function createMcpOAuth(options) {
                     const { rows } = await tx.query(`delete from oauth_request where hash=$1 and user_id=$2 and expires_at>now() and not approved returning *`, [tokenHash(parsed.data.nonce), request.user.userId]);
                     const pending = rows[0];
                     if (!pending ||
-                        pending.client_id !== config.OAUTH_CLIENT_ID ||
-                        !list(config.OAUTH_REDIRECT_URIS).includes(pending.redirect_uri) ||
+                        !registered(config, pending.client_id, pending.redirect_uri) ||
                         pending.resource !== oauthResource(config))
                         return null;
                     const redirect = new URL(pending.redirect_uri);
@@ -254,7 +273,7 @@ export function createMcpOAuth(options) {
                 if (!parsed.success)
                     return error(reply, 'invalid_request');
                 const b = parsed.data;
-                if (b.client_id !== config.OAUTH_CLIENT_ID || request.headers.authorization)
+                if (!registered(config, b.client_id) || request.headers.authorization)
                     return error(reply, 'invalid_client');
                 if (b.resource !== undefined && b.resource !== oauthResource(config))
                     return error(reply, 'invalid_target');
@@ -267,7 +286,7 @@ export function createMcpOAuth(options) {
                         if (!p ||
                             p.client_id !== b.client_id ||
                             p.redirect_uri !== b.redirect_uri ||
-                            !list(config.OAUTH_REDIRECT_URIS).includes(p.redirect_uri) ||
+                            !registered(config, p.client_id, p.redirect_uri) ||
                             p.resource !== oauthResource(config) ||
                             !allowed(config, p.user_id))
                             return null;
@@ -317,7 +336,7 @@ export function createMcpOAuth(options) {
                     .safeParse(request.body);
                 if (!parsed.success)
                     return error(reply, 'invalid_request');
-                if (parsed.data.client_id !== config.OAUTH_CLIENT_ID)
+                if (!registered(config, parsed.data.client_id))
                     return error(reply, 'invalid_client');
                 await pool.query(`update oauth_grant set revoked=true where client_id=$1 and id in (select grant_id from oauth_token where hash=$2)`, [parsed.data.client_id, tokenHash(parsed.data.token)]);
                 return noCache(reply).send({});
@@ -330,13 +349,13 @@ export function createMcpOAuth(options) {
                 await pool.query('delete from oauth_request where expires_at<now()');
                 await pool.query(`insert into oauth_request(hash,user_id,email,client_id,redirect_uri,resource,scopes,challenge,expires_at)
         values($1,$2,$3,$4,'revoke','revoke','{}','revoke',now()+interval '10 minutes')`, [tokenHash(nonce), request.user.userId, request.user.email, config.OAUTH_CLIENT_ID]);
-                const { rows } = await pool.query(`select id,created_at::text as created_at,scopes from oauth_grant where user_id=$1 and not revoked and expires_at>now() order by created_at desc`, [request.user.userId]);
+                const { rows } = await pool.query(`select id,client_id,created_at::text as created_at,scopes from oauth_grant where user_id=$1 and not revoked and expires_at>now() order by created_at desc`, [request.user.userId]);
                 reply.header('Content-Security-Policy', "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
                 return reply.type('text/html')
-                    .send(`<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ChatGPT-Verbindungen</title>
-        <h1>ChatGPT-Verbindungen</h1><p>${escape(request.user.email)}</p>
+                    .send(`<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Verbindungen</title>
+        <h1>Verbindungen</h1><p>${escape(request.user.email)}</p>
         <form method="post" action="${issuer(config)}/connections"><input type="hidden" name="nonce" value="${nonce}">
-        ${rows.map((g) => `<p>${escape(g.created_at)} · ${escape(g.scopes.join(', '))} <button name="grant" value="${g.id}">Widerrufen</button></p>`).join('') || '<p>Keine aktiven Verbindungen.</p>'}</form></html>`);
+        ${rows.map((g) => `<p>${escape(g.client_id)} · ${escape(g.created_at)} · ${escape(g.scopes.join(', '))} <button name="grant" value="${g.id}">Widerrufen</button></p>`).join('') || '<p>Keine aktiven Verbindungen.</p>'}</form></html>`);
             });
             // POST /oauth/connections: Widerruf einer Freigabe. Prüft Origin, verbraucht den Nonce des
             // Nutzers atomar und widerruft nur Freigaben, die diesem Nutzer gehören.
