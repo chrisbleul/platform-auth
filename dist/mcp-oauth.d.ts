@@ -5,6 +5,8 @@ export interface OAuthConfig {
     OAUTH_CLIENT_ID?: string | undefined;
     OAUTH_REDIRECT_URIS?: string | undefined;
     OAUTH_ALLOWED_USER_IDS?: string | undefined;
+    OAUTH_CLAUDE_CLIENT_ID?: string | undefined;
+    OAUTH_CLAUDE_REDIRECT_URI?: string | undefined;
 }
 export interface OAuthOptions {
     slug: string;
