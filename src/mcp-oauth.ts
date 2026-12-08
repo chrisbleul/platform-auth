@@ -34,6 +34,8 @@ export interface OAuthOptions {
   description?: string;
   /** Request read and write consent on the initial connection for this app. */
   requestWriteByDefault?: boolean;
+  /** Limit write-by-default consent to these OAuth client IDs when provided. */
+  requestWriteClientIds?: readonly string[];
 }
 export interface OAuthIdentity {
   userId: string;
@@ -280,9 +282,13 @@ export function createMcpOAuth(options: OAuthOptions) {
             requestedScopes.some((s) => !(SCOPES as readonly string[]).includes(s))
           )
             return error(reply, 'invalid_scope');
-          // Apps that opt in to write-by-default upgrade even an explicit read-only
-          // authorization request to the complete consent scope.
-          const scopes = options.requestWriteByDefault ? [...SCOPES] : requestedScopes;
+          // Apps can upgrade explicit read-only requests for selected clients to the
+          // complete consent scope without changing other clients' requested access.
+          const requestsWrite =
+            options.requestWriteByDefault &&
+            (!options.requestWriteClientIds ||
+              options.requestWriteClientIds.includes(q.client_id));
+          const scopes = requestsWrite ? [...SCOPES] : requestedScopes;
           const nonce = opaque();
           await pool.query(`delete from oauth_request where expires_at<now()`);
           await pool.query(

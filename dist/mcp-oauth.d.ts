@@ -15,6 +15,8 @@ export interface OAuthOptions {
     description?: string;
     /** Request read and write consent on the initial connection for this app. */
     requestWriteByDefault?: boolean;
+    /** Limit write-by-default consent to these OAuth client IDs when provided. */
+    requestWriteClientIds?: readonly string[];
 }
 export interface OAuthIdentity {
     userId: string;
