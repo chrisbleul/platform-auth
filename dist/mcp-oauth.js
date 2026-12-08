@@ -199,10 +199,13 @@ export function createMcpOAuth(options) {
                     return error(reply, 'invalid_client');
                 if (q.resource !== oauthResource(config))
                     return error(reply, 'invalid_target');
-                const scopes = [...new Set(q.scope.split(/\s+/).filter(Boolean))];
-                if (!scopes.includes(SCOPES[0]) ||
-                    scopes.some((s) => !SCOPES.includes(s)))
+                const requestedScopes = [...new Set(q.scope.split(/\s+/).filter(Boolean))];
+                if (!requestedScopes.includes(SCOPES[0]) ||
+                    requestedScopes.some((s) => !SCOPES.includes(s)))
                     return error(reply, 'invalid_scope');
+                // Apps that opt in to write-by-default upgrade even an explicit read-only
+                // authorization request to the complete consent scope.
+                const scopes = options.requestWriteByDefault ? [...SCOPES] : requestedScopes;
                 const nonce = opaque();
                 await pool.query(`delete from oauth_request where expires_at<now()`);
                 await pool.query(`insert into oauth_request(hash,user_id,email,client_id,redirect_uri,resource,scopes,challenge,state,expires_at)
