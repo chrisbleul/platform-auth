@@ -13,6 +13,8 @@ export interface OAuthOptions {
     name: string;
     loginRedirectHeader?: string;
     description?: string;
+    /** Request read and write consent on the initial connection for this app. */
+    requestWriteByDefault?: boolean;
 }
 export interface OAuthIdentity {
     userId: string;

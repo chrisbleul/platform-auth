@@ -54,7 +54,19 @@ export function createMcpOAuth(options) {
     };
     const oauthResource = (config) => `${config.PUBLIC_URL}${CHATGPT_MCP_PATH}`;
     const issuer = (config) => `${config.PUBLIC_URL}/oauth`;
-    const oauthChallenge = (config, error = 'invalid_token', scope = SCOPES[0]) => `Bearer resource_metadata="${config.PUBLIC_URL}/.well-known/oauth-protected-resource", error="${error}", error_description="Authorization required", scope="${scope}"`;
+    const fullScope = SCOPES.join(' ');
+    const defaultScope = options.requestWriteByDefault ? fullScope : SCOPES[0];
+    const oauthChallenge = (config, error = 'invalid_token', scope) => {
+        // Schreibwerkzeuge brauchen Leserechte ebenfalls. Ein fehlender Scope fordert den
+        // app-spezifischen Standard an; eine Schreibanforderung immer beide Scopes.
+        const requiredScopes = scope?.split(/\s+/).filter(Boolean) ?? [];
+        const requestedScope = requiredScopes.includes(SCOPES[1])
+            ? fullScope
+            : requiredScopes.length > 0
+                ? requiredScopes.join(' ')
+                : defaultScope;
+        return `Bearer resource_metadata="${config.PUBLIC_URL}/.well-known/oauth-protected-resource", error="${error}", error_description="Authorization required", scope="${requestedScope}"`;
+    };
     /** Opaque Tokens: Ressource, Lebensdauer, Widerruf und Identität kommen aus der DB, nicht aus Client-Headern. */
     async function resolveOAuth(pool, config, header) {
         if (!config.OAUTH_CLIENT_ID || !header?.match(/^Bearer [A-Za-z0-9_-]{43}$/i))
@@ -74,7 +86,7 @@ export function createMcpOAuth(options) {
         client_id: z.string().min(1).max(200),
         redirect_uri: z.string().min(1).max(2048),
         resource: z.string().min(1).max(2048),
-        scope: z.string().max(200).default(SCOPES[0]),
+        scope: z.string().max(200).default(defaultScope),
         code_challenge: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
         code_challenge_method: z.literal('S256'),
         state: z.string().max(2048).optional(),
